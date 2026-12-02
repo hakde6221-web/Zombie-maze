@@ -1,0 +1,103 @@
+name: Сборка APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Unpack
+        run: |
+          set -e
+          mkdir -p _p
+          unzip -q -o ./*.zip -d _p
+          [ -f buildozer.spec ] && cp buildozer.spec /tmp/repo.spec || true
+          spec=$(find _p -maxdepth 3 -name buildozer.spec | head -1)
+          if [ -n "$spec" ]; then cp -a "$(dirname "$spec")"/. .; else cp -a _p/. .; fi
+          rm -rf _p
+          rm -f ./*.zip
+          [ -f /tmp/repo.spec ] && cp /tmp/repo.spec buildozer.spec || true
+          if [ ! -f main.py ]; then
+            for f in maze.py game.py; do
+              if [ -f "$f" ]; then cp "$f" main.py; break; fi
+            done
+          fi
+          ls -la
+          test -f buildozer.spec || { echo "buildozer.spec НЕ НАЙДЕН"; exit 1; }
+          test -f main.py || { echo "main.py НЕ НАЙДЕН"; exit 1; }
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip zip git autoconf automake libtool pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev python3-dev
+          python -m pip install --upgrade pip
+          pip install "cython==0.29.36" "setuptools<71" "buildozer==1.5.0"
+
+      - name: Prepare python-for-android
+        run: |
+          set -e
+          P4A_DIR="$HOME/.buildozer/android/platform/python-for-android"
+          mkdir -p "$HOME/.buildozer/android/platform"
+          git clone -b master --single-branch https://github.com/kivy/python-for-android.git "$P4A_DIR"
+          cd "$P4A_DIR"
+          git reset --hard e155baf9f94ef6ef0589541210e9cdb20f960d52
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("pythonforandroid/recipes/pygame/__init__.py")
+          s = p.read_text()
+          m = 'setup_template = open(join("buildconfig", "Setup.Android.SDL2.in")).read()'
+          if "simd_blitters_sse2.c" not in s and m in s:
+              s = s.replace(m, m + '\n            setup_template = setup_template.replace(\n                "surface src_c/surface.c",\n                "surface src_c/simd_blitters_sse2.c src_c/simd_blitters_avx2.c src_c/surface.c")')
+              p.write_text(s)
+          PY
+
+      - name: Keystore
+        run: |
+          set -e
+          PASS=maze123456
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            printf '%s' "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\n' | base64 -d > maze.keystore || true
+          fi
+          if [ -s maze.keystore ] && keytool -list -keystore maze.keystore -storepass "$PASS" -alias maze >/dev/null 2>&1; then
+            echo "Ключ из секрета подходит (alias=maze)."
+          else
+            echo "ВНИМАНИЕ: ключ из секрета не подходит — создаю новый."
+            rm -f maze.keystore
+            keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass "$PASS" -keypass "$PASS" -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+          fi
+
+      - name: Build
+        env:
+          P4A_RELEASE_KEYSTORE: ${{ github.workspace }}/maze.keystore
+          P4A_RELEASE_KEYALIAS: maze
+          P4A_RELEASE_KEYSTORE_PASSWD: maze123456
+          P4A_RELEASE_KEYALIAS_PASSWD: maze123456
+        run: buildozer -v android release
+
+      - name: Collect APK
+        run: |
+          set -e
+          apk=$(ls -t bin/*release*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || { echo "APK не найден"; ls -la bin; exit 1; }
+          cp "$apk" ZombieMaze-1.0.apk
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZombieMaze-1.0-apk
+          path: ZombieMaze-1.0.apk
+          if-no-files-found: error
